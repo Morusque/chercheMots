@@ -1,5 +1,5 @@
-GLAFF : 1406857 lignes, 1343032 retenues (66s)
-Morphalou : 976570 formes, 970129 retenues (25s)
+GLAFF : 1406857 lignes, 1343032 retenues (64s)
+Morphalou : 976570 formes, 970129 retenues (22s)
 Lexique : 142694 lignes, 142345 retenues
 Graphies sans ligature fusionnees (coeur -> cœur) : 857
 Entrees (forme, nature) avant selection : 1266133
@@ -13,7 +13,7 @@ Phonetisation automatique (gruut) : 13160/13160 formes (0s)
 Prononciations par source : {'GLAFF': 143041, 'Lexique': 14560, 'pluriel': 1901, 'Morphalou': 17446, 'gruut': 14285, 'meme forme': 12772, 'cmudict': 693}
 Frequences par source : {'Lexique': 123383, 'GLAFF (corpus)': 36231, 'estimee (rang fastText)': 45084}
 Corrections manuelles appliquees : 3
-Vecteurs lus : 160790 (24s)
+Vecteurs lus : 160790 (42s)
 
 --- Bilan ---
 Entrees : 204696
@@ -24,9 +24,14 @@ Noms/adjectifs sans genre unique (epicenes compris) : 20762
 Noms/adjectifs sans nombre unique (invariables compris) : 4951
 Sans vecteur : 0
 Ecrit vectors.bin : 160790 vecteurs (24.8 Mo)
+
+--- Vecteurs word2vec (frWac, lemmatise) ---
+Vecteurs : 62514 (8s) ; entrees sans vecteur : 7099 (0.03 % des occurrences)
+Sans vecteur, les plus frequentes : celles-là, desquels, desquelles, garde-à-vous, micheton, rouquemoute, boghei, gammée, pitaine, gammées, michetons, vivats, germano-soviétique, auto-entrepreneur, non-responsabilité, berzingue, haut-le-corps, oto-rhino, skunks, dégueulis, franco-russe, télègue, voyez-vous, porte-cigarettes, automitrailleuses, sourdingue, franco-britannique, saillaient, là-dehors, douance, là-derrière, israélo-palestinien, deux-chevaux, franco-britanniques, clopinettes, austro-hongroise, par-devers, sourdait, talbins, fortifs
+Ecrit vectors_w2v.bin : 62514 vecteurs (16.7 Mo)
 Ecrit words_meta.json (14.2 Mo)
 
---- Validation de la quantification (4 bits) ---
+--- Validation de la quantification fastText (4 bits) ---
   'musique': 10 plus proches voisins identiques a 90%
   'musique': 30 plus proches voisins identiques a 90%
   'chanson': 10 plus proches voisins identiques a 90%
@@ -37,6 +42,18 @@ Ecrit words_meta.json (14.2 Mo)
   'mer': 30 plus proches voisins identiques a 90%
   'acide': 10 plus proches voisins identiques a 80%
   'acide': 30 plus proches voisins identiques a 83%
+
+--- Validation de la quantification word2vec (4 bits) ---
+  'musique': 10 plus proches voisins identiques a 90%
+  'musique': 30 plus proches voisins identiques a 87%
+  'chanson': 10 plus proches voisins identiques a 100%
+  'chanson': 30 plus proches voisins identiques a 87%
+  'amour': 10 plus proches voisins identiques a 100%
+  'amour': 30 plus proches voisins identiques a 93%
+  'mer': 10 plus proches voisins identiques a 80%
+  'mer': 30 plus proches voisins identiques a 93%
+  'acide': 10 plus proches voisins identiques a 90%
+  'acide': 30 plus proches voisins identiques a 80%
 
 --- Comparaison avec l'ancienne base (coeur = cœur) ---
 Formes : ancienne 85141, nouvelle 160790, communes 84204, retirees 937, ajoutees 76586
@@ -70,4 +87,4 @@ Exemples de prononciations differentes (ancienne -> nouvelle) :
   taquinerie : tt aa kk ii nn ee rr ii -> tt aa kk ii nn rr ii
   vaudevilles : vv oo dd ee vv ii ll -> vv oo dd vv ii ll
 
-Termine en 156s
+Termine en 173s

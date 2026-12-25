@@ -5,7 +5,7 @@
 // suffit a invalider le cache.
 
 const CACHE_NAME = "chercheMots-v1";
-const DATA_FILES = ["words_meta.json", "vectors.bin"];
+const DATA_FILES = ["words_meta.json", "vectors.bin", "vectors_w2v.bin"];
 
 self.addEventListener("install", () => {
 	self.skipWaiting();

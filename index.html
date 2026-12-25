@@ -95,6 +95,21 @@
             margin-top: 4px;
         }
 
+        /* choix du modele de sens : libelle sur une ligne, menu sur toute la largeur du bloc */
+        .search-section label.model-choice {
+            display: block;
+            margin: 8px 0 0;
+        }
+
+        .model-choice select {
+            display: block;
+            width: 100%;
+            max-width: 100%;
+            box-sizing: border-box;
+            margin-top: 3px;
+            font-size: 13px;
+        }
+
         .semantic-field {
             display: flex;
             gap: 4px;
@@ -203,9 +218,9 @@
 
     </style>
     <script>
-		// Incrementer quand words_meta.json / vectors.bin sont regeneres :
-		// l'URL change et le service worker retelecharge les donnees.
-		const DATA_VERSION = 5;
+		// Incrementer quand words_meta.json / vectors.bin / vectors_w2v.bin sont
+		// regeneres : l'URL change et le service worker retelecharge les donnees.
+		const DATA_VERSION = 6;
 		const MAX_DISPLAYED_RESULTS = 500;
 		const MAX_SUGGESTIONS = 15;
 
@@ -262,26 +277,18 @@
 
 			const meta = JSON.parse(new TextDecoder().decode(metaBytes));
 
-			// vectors.bin : Float32[vectorCount] (echelles) puis les vecteurs quantifies,
-			// sur 8 bits ou sur 4 bits (deux composantes par octet, decalees de +8).
-			// vecIndex[i] : ligne du vecteur du mot i (-1 : aucun), partagee par les homographes.
-			const vecBuffer = vecBytes.buffer.slice(vecBytes.byteOffset, vecBytes.byteOffset + vecBytes.byteLength);
+			// vectors.bin : vecteurs fastText. vecIndex[i] : ligne du vecteur du mot i
+			// (-1 : aucun), partagee par les homographes.
+			const vecBuffer = toArrayBuffer(vecBytes);
 			const vectorCount = meta.vectorCount ?? meta.count;
-			const scales = new Float32Array(vecBuffer, 0, vectorCount);
-			let q;
-			if (meta.vectorBits === 4) {
-				const packed = new Uint8Array(vecBuffer, vectorCount * 4, vectorCount * meta.dims / 2);
-				q = new Int8Array(vectorCount * meta.dims);
-				for (let k = 0; k < packed.length; k++) {
-					q[2 * k] = (packed[k] & 15) - 8;
-					q[2 * k + 1] = (packed[k] >> 4) - 8;
-				}
-			} else {
-				q = new Int8Array(vecBuffer, vectorCount * 4, vectorCount * meta.dims);
-			}
 			const vecIndex = meta.vecIndex
 				? Int32Array.from(meta.vecIndex)
 				: Int32Array.from({ length: meta.count }, (_, i) => i);
+			const fasttext = {
+				dims: meta.dims,
+				vecIndex,
+				...unpackVectors(vecBuffer, 0, vectorCount, meta.dims, meta.vectorBits),
+			};
 
 			// Index cle de recherche -> liste des indices (homographes inclus)
 			const keys = meta.words.map(searchKey);
@@ -314,7 +321,83 @@
 				}
 			}
 
-			DB = { ...meta, keys, scales, q, vecIndex, wordIndex, verbNature, isInfinitive, verbLemmas };
+			DB = { ...meta, keys, wordIndex, verbNature, isInfinitive, verbLemmas, models: { fasttext } };
+		}
+
+		function toArrayBuffer(bytes) {
+			return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+		}
+
+		// Float32[vectorCount] (echelles) puis les vecteurs quantifies, sur 8 bits ou
+		// sur 4 bits (deux composantes par octet, decalees de +8)
+		function unpackVectors(buffer, offset, vectorCount, dims, bits) {
+			const scales = new Float32Array(buffer, offset, vectorCount);
+			const start = offset + vectorCount * 4;
+			let q;
+			if (bits === 4) {
+				const packed = new Uint8Array(buffer, start, vectorCount * dims / 2);
+				q = new Int8Array(vectorCount * dims);
+				for (let k = 0; k < packed.length; k++) {
+					q[2 * k] = (packed[k] & 15) - 8;
+					q[2 * k + 1] = (packed[k] >> 4) - 8;
+				}
+			} else {
+				q = new Int8Array(buffer, start, vectorCount * dims);
+			}
+			return { scales, q };
+		}
+
+		// Modeles de sens : fastText (charge au demarrage) ou word2vec frWac, le modele
+		// de Cemantix (charge a la demande). Le second est lemmatise : chaque forme a
+		// le vecteur de son lemme ("chats" -> "chat").
+		// Fichier : Int32[count] (ligne du vecteur de chaque mot, -1 : aucun), puis
+		// les echelles et les vecteurs comme dans vectors.bin.
+		let word2vecPromise = null;
+		function loadWord2vec(onProgress) {
+			if (!word2vecPromise) {
+				const info = DB.word2vec;
+				word2vecPromise = fetchBytes(info.file + "?v=" + DATA_VERSION, onProgress).then(bytes => {
+					const buffer = toArrayBuffer(bytes);
+					DB.models.word2vec = {
+						dims: info.dims,
+						vecIndex: new Int32Array(buffer, 0, DB.count),
+						...unpackVectors(buffer, DB.count * 4, info.vectorCount, info.dims, info.vectorBits),
+					};
+					return DB.models.word2vec;
+				}).catch(error => {
+					word2vecPromise = null; // nouvel essai a la prochaine demande
+					throw error;
+				});
+			}
+			return word2vecPromise;
+		}
+
+		function selectedModelName() {
+			const select = document.getElementById("semanticModel");
+			return DB && DB.word2vec ? select.value : "fasttext";
+		}
+
+		// Modele choisi, en le telechargeant si besoin (texte de progression dans le bouton)
+		async function getActiveModel() {
+			const name = selectedModelName();
+			if (DB.models[name]) return DB.models[name];
+			const searchButton = document.getElementById("searchButton");
+			let received = 0;
+			try {
+				return await loadWord2vec(bytes => {
+					received += bytes;
+					searchButton.textContent = "Chargement du modèle... " + (received / 1e6).toFixed(1) + " Mo";
+				});
+			} finally {
+				searchButton.textContent = "Rechercher";
+			}
+		}
+
+		function onModelChange() {
+			const name = document.getElementById("semanticModel").value;
+			try { localStorage.setItem("semanticModel", name); } catch (e) { /* stockage indisponible */ }
+			// telechargement anticipe, pour que la recherche suivante soit immediate
+			if (DB && name === "word2vec" && DB.word2vec) getActiveModel().catch(console.error);
 		}
 
 		function getPronunciations(i) {
@@ -364,29 +447,32 @@
 			return matches;
 		}
 
-		// Premier vecteur disponible pour un mot donne, ou null
-		function getWordVector(word) {
+		// Vecteur d'un mot dans le modele donne, ou null. Entre homographes (qui ont des
+		// vecteurs differents dans le modele lemmatise : "est" -> etre / est), on prend
+		// la lecture la plus frequente.
+		function getWordVector(word, model) {
+			let best = -1;
 			for (const ri of DB.wordIndex.get(searchKey(word)) || []) {
-				const v = DB.vecIndex[ri];
-				if (v >= 0 && DB.scales[v] > 0) {
-					return { q: DB.q.subarray(v * DB.dims, (v + 1) * DB.dims), scale: DB.scales[v] };
-				}
+				const v = model.vecIndex[ri];
+				if (v >= 0 && model.scales[v] > 0 && (best < 0 || DB.freqs[ri] > DB.freqs[best])) best = ri;
 			}
-			return null;
+			if (best < 0) return null;
+			const v = model.vecIndex[best];
+			return { q: model.q.subarray(v * model.dims, (v + 1) * model.dims), scale: model.scales[v] };
 		}
 
 		// Calcule la distance semantique de chaque indice : moyenne des cosinus vers
 		// les mots "evoque" moins moyenne des cosinus vers les mots "n'evoque pas".
 		// Les vecteurs sont normalises a la construction : cosinus = scaleA*scaleB*dot(qA,qB).
 		// Renvoie un tableau aligne sur indices, ou null si aucun mot de reference utilisable.
-		function semanticDistances(indices, evokeWords, avoidWords) {
+		function semanticDistances(indices, evokeWords, avoidWords, model) {
 			const warning = document.getElementById("semanticWarning");
 			const unknown = [];
 
 			const collect = (wordList, weight) => {
 				const refs = [];
 				for (const word of wordList) {
-					const vec = getWordVector(word);
+					const vec = getWordVector(word, model);
 					if (vec) refs.push(vec);
 					else unknown.push(word);
 				}
@@ -400,11 +486,12 @@
 			}
 			if (refs.length === 0) return null;
 
-			const dims = DB.dims;
+			const dims = model.dims;
+			const mq = model.q;
 			const distances = new Float64Array(indices.length);
 			for (let k = 0; k < indices.length; k++) {
-				const v = DB.vecIndex[indices[k]];
-				const scale = v >= 0 ? DB.scales[v] : 0;
+				const v = model.vecIndex[indices[k]];
+				const scale = v >= 0 ? model.scales[v] : 0;
 				if (scale === 0) {
 					distances[k] = Infinity; // pas de vecteur pour ce mot
 					continue;
@@ -414,7 +501,7 @@
 				for (const ref of refs) {
 					let dot = 0;
 					for (let d = 0; d < dims; d++) {
-						dot += ref.q[d] * DB.q[off + d];
+						dot += ref.q[d] * mq[off + d];
 					}
 					net += ref.scale * scale * dot;
 				}
@@ -672,10 +759,21 @@
 				let sorted = indices;
 				let distances = null;
 				if (evokeWords.length || avoidWords.length) {
-					distances = semanticDistances(indices, evokeWords, avoidWords);
+					let model;
+					try {
+						model = await getActiveModel();
+					} catch (error) {
+						console.error(error);
+						document.getElementById("semanticWarning").textContent =
+							"Le modèle word2vec Fauconnier n'a pas pu être téléchargé, fastText est utilisé à la place.";
+						model = DB.models.fasttext;
+					}
+					distances = semanticDistances(indices, evokeWords, avoidWords, model);
 				}
 				if (distances) {
-					const order = Array.from(indices.keys()).sort((a, b) => distances[a] - distances[b]);
+					// a egalite (formes d'un meme lemme dans le modele word2vec), le plus frequent d'abord
+					const order = Array.from(indices.keys()).sort((a, b) =>
+						distances[a] - distances[b] || DB.freqs[indices[b]] - DB.freqs[indices[a]]);
 					sorted = order.map(k => indices[k]);
 					distances = order.map(k => distances[k]);
 				} else {
@@ -857,6 +955,18 @@
 				});
 				searchButton.disabled = false;
 				searchButton.textContent = "Rechercher";
+				// choix du modele de sens : memorise d'une visite a l'autre
+				const modelSelect = document.getElementById("semanticModel");
+				if (!DB.word2vec) {
+					document.getElementById("semanticModelLabel").style.display = "none";
+				} else {
+					let saved = null;
+					try { saved = localStorage.getItem("semanticModel"); } catch (e) { /* stockage indisponible */ }
+					if (saved === "word2vec") {
+						modelSelect.value = saved;
+						onModelChange();
+					}
+				}
 			} catch (error) {
 				console.error(error);
 				searchButton.textContent = "Erreur de chargement de la base";
@@ -928,6 +1038,12 @@
 				</div>
 				<button type="button" class="add-field-button" onclick="addSemanticField('evokeFields')">+</button>
 				<div id="semanticWarning" class="warning"></div>
+				<label class="slider-label model-choice" id="semanticModelLabel">Sens selon :
+					<select id="semanticModel" onchange="onModelChange()" title="fastText : mots semblables ; word2vec de J.-P. Fauconnier : mots associés">
+						<option value="fasttext">fastText (mots semblables)</option>
+						<option value="word2vec">Fauconnier (mots associés)</option>
+					</select>
+				</label>
 			</div>
 
 			<div class="search-section">
@@ -984,12 +1100,14 @@
         </div>
 
 		<div class="credits">
-			<a href="../document/">Explications, vidéos et version hors ligne</a>.
+			<a href="https://nurykabe.com/dump/tools/chercheMots/document/">Explications, vidéos et version hors ligne</a>.
 			Données dérivées de
 			<a href="http://redac.univ-tlse2.fr/lexiques/glaff.html">GLÀFF</a> (CLLE-ERSS, d'après le Wiktionnaire, CC BY-SA 3.0),
 			<a href="https://www.ortolang.fr/market/lexicons/morphalou">Morphalou 3.1</a> (ATILF / CNRS, LGPL-LR),
-			<a href="http://www.lexique.org">Lexique 3.83</a> (CC BY-SA 4.0) et des vecteurs
-			<a href="https://fasttext.cc/docs/en/crawl-vectors.html">fastText</a> (CC BY-SA 3.0) ;
+			<a href="http://www.lexique.org">Lexique 3.83</a> (CC BY-SA 4.0), des vecteurs
+			<a href="https://fasttext.cc/docs/en/crawl-vectors.html">fastText</a> (CC BY-SA 3.0)
+			et des vecteurs word2vec frWac de
+			<a href="https://fauconnier.github.io/#data">Jean-Philippe Fauconnier</a> (CC BY 3.0) ;
 			prononciations complémentaires par <a href="https://github.com/rhasspy/gruut">gruut</a>.
 			Les fichiers de données sont redistribués sous les mêmes conditions (CC BY-SA).
 		</div>

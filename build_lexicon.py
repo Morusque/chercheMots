@@ -13,6 +13,8 @@ words_database.xml :
   - cmudict_fr.txt, puis gruut (phonetisation automatique, pip install gruut[fr]),
     puis l'ancienne base : derniers recours pour la prononciation
   - fastText cc.fr.300 : vecteurs semantiques (lancer index_fasttext.py avant)
+  - word2vec frWac de J.-P. Fauconnier (CC BY 3.0, le modele de Cemantix) :
+    second jeu de vecteurs, lemmatise ; chaque forme recoit le vecteur de son lemme
   - corrections.tsv : corrections manuelles, appliquees en dernier
 
 Une entree = une forme + une nature. Les homographes sont donc separes :
@@ -31,6 +33,9 @@ Format de sortie (lu par index.html) :
     separees par "|"), vecIndex (ligne du vecteur, -1 : aucun)
   - vectors.bin : Float32[vectorCount] (echelles) puis les vecteurs quantifies
     sur vectorBits bits (4 bits : deux composantes par octet, +8)
+  - vectors_w2v.bin (decrit par meta.word2vec) : Int32[count] (ligne du vecteur de
+    chaque entree, -1 : aucun), Float32[vectorCount] (echelles), puis les vecteurs
+    quantifies comme dans vectors.bin
 
 Usage : python build_lexicon.py
 Les sources sont dans sources/ (voir sources/LISEZMOI.txt).
@@ -62,6 +67,9 @@ META_PATH = "words_meta.json"
 VEC_PATH = "vectors.bin"
 REPORT_PATH = "rapport_construction.txt"
 GRUUT_CACHE = "sources/gruut_cache.json"
+# Modele lemmatise, avec expressions, seuil 10 occurrences : celui de Cemantix
+WORD2VEC_BIN = "sources/word2vec/frWac_no_postag_phrase_500_cbow_cut10.bin"
+W2V_VEC_PATH = "vectors_w2v.bin"
 DIMS = 300
 # 4 bits : vecteurs deux fois plus legers, ~90 % des 30 plus proches voisins
 # inchanges ; 8 bits : classements quasi identiques aux vecteurs d'origine
@@ -717,12 +725,12 @@ def quantize(matrix, bits):
     return scales, q, unit, packed
 
 
-def validate_quantization(rows, scales, quantized, normalized):
-    log(f"\n--- Validation de la quantification ({VECTOR_BITS} bits) ---")
+def validate_quantization(rows, scales, quantized, normalized, key="vec", label="fastText"):
+    log(f"\n--- Validation de la quantification {label} ({VECTOR_BITS} bits) ---")
     slot_of = {}
     for r in rows:
-        if r["vec"] >= 0:
-            slot_of.setdefault(r["word"], r["vec"])
+        if r[key] >= 0:
+            slot_of.setdefault(r["word"], r[key])
     deq = quantized.astype(np.float32) * scales[:, None]
     for test_word in TEST_WORDS:
         i = slot_of.get(test_word)
@@ -734,6 +742,85 @@ def validate_quantization(rows, scales, quantized, normalized):
         for n in (10, TOP_N):
             overlap = len(set(np.argsort(-exact)[:n]) & set(np.argsort(-approx)[:n])) / n
             log(f"  '{test_word}': {n} plus proches voisins identiques a {overlap * 100:.0f}%")
+
+
+def word2vec_candidates(word):
+    """Graphies a essayer dans le vocabulaire frWac : minuscules, "oe" pour "œ",
+    "_" pour le trait d'union des composes ("micro_onde")."""
+    w = word.lower().replace("’", "'")
+    out = []
+    for c in (w, w.replace("œ", "oe").replace("æ", "ae")):
+        for d in (c, c.replace("-", "_")):
+            if d not in out:
+                out.append(d)
+    return out
+
+
+def read_word2vec(wanted):
+    """Lit dans le binaire word2vec (format v0.1c) les vecteurs des mots de `wanted`.
+    Le fichier (2 Go) est parcouru sans etre charge : seuls les mots voulus sont lus."""
+    import mmap
+    found = {}
+    with open(WORD2VEC_BIN, "rb") as f:
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        nl = mm.find(b"\n")
+        n, dim = map(int, mm[:nl].split())
+        pos = nl + 1
+        for _ in range(n):
+            sp = mm.find(b" ", pos)
+            word = mm[pos:sp].decode("utf-8", errors="replace").lstrip("\n")
+            pos = sp + 1
+            if word in wanted and word not in found:
+                found[word] = np.frombuffer(mm[pos:pos + 4 * dim], dtype="<f4").copy()
+            pos += 4 * dim
+        mm.close()
+    return found, dim
+
+
+def build_word2vec(rows):
+    """Second jeu de vecteurs (modele lemmatise) : chaque entree prend le vecteur de
+    son lemme, sinon celui de sa forme, sinon celui d'un autre lemme de la meme forme
+    (participe employe comme adjectif -> verbe). Remplit r["vec2"]."""
+    if not os.path.exists(WORD2VEC_BIN):
+        log(f"\n{WORD2VEC_BIN} absent : pas de vecteurs word2vec")
+        return None, 0
+    t0 = time.time()
+    lemmas_of = defaultdict(list)
+    for r in rows:
+        lemmas_of[r["word"]].append(r["word"] if r["lemme"] in ("", "=") else r["lemme"])
+    chains = []
+    wanted = set()
+    for r in rows:
+        own = r["word"] if r["lemme"] in ("", "=") else r["lemme"]
+        chain = []
+        for base in [own, r["word"], *lemmas_of[r["word"]]]:
+            for c in word2vec_candidates(base):
+                if c not in chain:
+                    chain.append(c)
+        chains.append(chain)
+        wanted.update(chain)
+    found, dim = read_word2vec(wanted)
+    slot = {}
+    vectors = []
+    for r, chain in zip(rows, chains):
+        hit = next((c for c in chain if c in found), None)
+        if hit is None:
+            r["vec2"] = -1
+            continue
+        if hit not in slot:
+            slot[hit] = len(vectors)
+            vectors.append(found[hit])
+        r["vec2"] = slot[hit]
+    matrix = np.stack(vectors)
+    missing = [r for r in rows if r["vec2"] < 0]
+    total_freq = sum(max(r["freq"], 0) for r in rows)
+    lost_freq = sum(max(r["freq"], 0) for r in missing)
+    log(f"\n--- Vecteurs word2vec (frWac, lemmatise) ---")
+    log(f"Vecteurs : {len(vectors)} ({time.time() - t0:.0f}s) ; entrees sans vecteur : {len(missing)} "
+        f"({100 * lost_freq / max(total_freq, 1e-9):.2f} % des occurrences)")
+    missing.sort(key=lambda r: -r["freq"])
+    log("Sans vecteur, les plus frequentes :", ", ".join(r["word"] for r in missing[:40]))
+    return matrix, dim
 
 
 def compare_with_old(meta, old):
@@ -807,11 +894,28 @@ def main():
         f.write(scales.astype("<f4").tobytes())
         f.write(packed.tobytes())
     log(f"Ecrit {VEC_PATH} : {len(matrix)} vecteurs ({os.path.getsize(VEC_PATH) / 1e6:.1f} Mo)")
+
+    w2v_matrix, w2v_dims = build_word2vec(rows)
+    if w2v_matrix is not None:
+        w2v_scales, w2v_q, w2v_norm, w2v_packed = quantize(w2v_matrix, VECTOR_BITS)
+        meta["word2vec"] = {
+            "file": W2V_VEC_PATH,
+            "dims": w2v_dims,
+            "vectorBits": VECTOR_BITS,
+            "vectorCount": len(w2v_matrix),
+        }
+        with open(W2V_VEC_PATH, "wb") as f:
+            f.write(np.array([r["vec2"] for r in rows], dtype="<i4").tobytes())
+            f.write(w2v_scales.astype("<f4").tobytes())
+            f.write(w2v_packed.tobytes())
+        log(f"Ecrit {W2V_VEC_PATH} : {len(w2v_matrix)} vecteurs ({os.path.getsize(W2V_VEC_PATH) / 1e6:.1f} Mo)")
     with open(META_PATH, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, separators=(",", ":"))
     log(f"Ecrit {META_PATH} ({os.path.getsize(META_PATH) / 1e6:.1f} Mo)")
 
     validate_quantization(rows, scales, quantized, normalized)
+    if w2v_matrix is not None:
+        validate_quantization(rows, w2v_scales, w2v_q, w2v_norm, key="vec2", label="word2vec")
     compare_with_old(meta, old)
     log(f"\nTermine en {time.time() - t0:.0f}s")
 
